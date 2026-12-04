@@ -14,7 +14,8 @@ module Scute
         @client = client
       end
 
-      # page, per_page, and the API's filters (status, search, ...).
+      # page, limit (per page), and the API's filters: q (search), status, id,
+      # created_before, entra_oid.
       def list(**params)
         query = params.empty? ? "" : "?#{URI.encode_www_form(params.compact)}"
         @client.request(:get, @client.app_path("/users#{query}"))
