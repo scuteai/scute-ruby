@@ -24,6 +24,18 @@ RSpec.describe "content vectors" do
 
   def stringified(value) = JSON.parse(JSON.generate(value))
 
+  # Kind counts as they're sent to POST /agent/findings: the API refuses a whole batch over one name it doesn't accept.
+  describe "report kinds" do
+    JSON.parse(File.read(File.join(__dir__, "fixtures", "content-vectors.json"), encoding: "UTF-8"))["reportKinds"].each do |c|
+      it c["name"] do
+        out = Scute::Harness::ContentReports.report_kinds(c["input"])
+        expect(out.to_a).to eq(c["expect"].to_a) # same names, counts and order
+        expect(out.size).to be <= 20
+        expect(out.keys).to all(match(/\A[a-z0-9][a-z0-9_.-]{0,39}(?::[a-z0-9][a-z0-9_.-]{0,39})?\z/))
+      end
+    end
+  end
+
   it "has vectors" do
     expect(vectors.size).to be > 60
   end
