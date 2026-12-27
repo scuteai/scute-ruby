@@ -10,9 +10,10 @@ module Scute
     module ContentReports
       # The tool name a detection in the model's own output is reported under.
       MODEL_OUTPUT = "model"
-      # Detections go to Scute in batches of this many, this long after the first one queued.
+      # Detections go to Scute in batches of this many, this many seconds after the first
+      # one queued, and on their own at most one request per that long (the API takes 120 a minute).
       FINDINGS_BATCH = 50
-      FINDINGS_DELAY = 0.25
+      FINDINGS_DELAY = 1.0
       FINDINGS_KEPT = 500
       # What the API takes in one finding: this many kinds, names and a tool name of this length.
       KINDS_MAX = 20
@@ -48,32 +49,30 @@ module Scute
         counted = ContentReports.report_kinds(kinds)
         return if counted.empty?
 
-        @lock.synchronize do
+        full = @lock.synchronize do
           queue = (@findings ||= [])
           queue << { tool: ContentReports.report_tool(tool), where: where.to_s, action: action.to_s, kinds: counted,
                      at: Time.now.utc.iso8601(3) }
           queue.shift(queue.size - FINDINGS_KEPT) if queue.size > FINDINGS_KEPT
+          queue.size >= FINDINGS_BATCH && !@findings_early && (@findings_early = true)
         end
-        schedule_findings
+        # A full batch doesn't wait for the timer (still at most one request a second).
+        full ? Thread.new { send_findings_once }.tap { |t| t.report_on_exception = false } : schedule_findings
         nil
       end
 
-      # Send the content detections still queued for Scute now. They go out
-      # on their own shortly after the first one queued; call this before a
-      # short-lived process exits. Never raises: a report that fails is
-      # dropped. Without a task token (the run hasn't started its task yet)
+      # Send the content detections still queued for Scute now, batch after
+      # batch. On their own they go out a second after the first one queued,
+      # at most one request a second; call this before a short-lived process
+      # exits. Never raises: a report that fails is dropped, except a
+      # throttled one (429), which is kept and tried once more a second
+      # later. Without a task token (the run hasn't started its task yet)
       # nothing is sent and the queue is kept.
       def flush_findings
-        sending = @lock.synchronize do
-          @findings_timer = nil
-          @findings_sending ||= Mutex.new
-        end
-        sending.synchronize do
+        findings_sending.synchronize do
           loop do
             bearer, batch = next_findings
-            break if batch.empty?
-
-            send_findings(bearer, batch)
+            break if batch.empty? || send_findings(bearer, batch) == :throttled
           end
         end
         nil
@@ -153,10 +152,28 @@ module Scute
       def findings_timer
         thread = Thread.new do
           sleep FINDINGS_DELAY
-          flush_findings
+          @lock.synchronize { @findings_timer = nil }
+          send_findings_once
         end
         thread.report_on_exception = false
         thread
+      end
+
+      def findings_sending = @lock.synchronize { @findings_sending ||= Mutex.new }
+
+      # What goes out on its own: one batch, and never sooner than a second
+      # after this run's last findings request. What is left waits for the timer.
+      def send_findings_once
+        findings_sending.synchronize do
+          waited = @findings_sent_at.nil? || Process.clock_gettime(Process::CLOCK_MONOTONIC) - @findings_sent_at >= FINDINGS_DELAY
+          bearer, batch = waited ? next_findings : [nil, []]
+          send_findings(bearer, batch) unless batch.empty?
+        end
+        @lock.synchronize { @findings_early = false }
+        schedule_findings
+        nil
+      rescue StandardError
+        nil
       end
 
       def content_guard(options)
@@ -199,19 +216,34 @@ module Scute
       # The findings POST and nothing else: no task is started and whoami is not asked.
       def send_findings(bearer, batch)
         task = state["task_id"] || @whoami&.fetch("task", nil)
-        harness.client.http.request(:post, harness.client.auth_path("/agent/findings"), bearer: bearer,
-                                                                                        body: { findings: batch.map { |f| f.merge(task: task) } },
-                                                                                        idempotent: false)
+        @findings_sent_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        body = { findings: batch.map { |f| f.except(:retried).merge(task: task) } }
+        harness.client.http.request(:post, harness.client.auth_path("/agent/findings"), bearer: bearer, body: body, idempotent: false)
+        :sent
       rescue APIError => e
         # 404: an API without this endpoint. 401, 403: this run's token can't report.
-        # Anything else (a refused batch, a throttle) costs that batch only.
-        if e.status == 404
-          harness.findings_unsupported = true
-        elsif [401, 403].include?(e.status)
-          @findings_off = true
+        # 429: kept and tried once more. Anything else costs that batch only.
+        case e.status
+        when 404 then harness.findings_unsupported = true
+        when 401, 403 then @findings_off = true
+        when 429 then return keep_throttled(batch)
         end
+        :dropped
       rescue StandardError
-        nil # dropped: couldn't reach Scute
+        :dropped # couldn't reach Scute
+      end
+
+      # A throttled batch goes back to the front of the queue for one more
+      # try a second later; entries that were already tried again are dropped.
+      def keep_throttled(batch)
+        again = batch.reject { |f| f[:retried] }.map { |f| f.merge(retried: true) }
+        @lock.synchronize do
+          queue = (@findings ||= [])
+          queue.unshift(*again)
+          queue.shift(queue.size - FINDINGS_KEPT) if queue.size > FINDINGS_KEPT
+        end
+        schedule_findings
+        :throttled
       end
     end
 

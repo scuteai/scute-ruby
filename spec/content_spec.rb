@@ -129,6 +129,8 @@ RSpec.describe Scute::Guards::Content do
     end
 
     it "sends on its own shortly after a detection, off the call's path" do
+      expect(Scute::Harness::ContentReports::FINDINGS_DELAY).to eq(1.0)
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 0.05)
       run = started_with
       run.after("read_file", {}, "id #{aws_id}")
       expect(findings).to be_empty
@@ -175,6 +177,7 @@ RSpec.describe Scute::Guards::Content do
     end
 
     it "sends what waited once the run starts its task, on its own" do
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 0.05)
       run = run_with
       run.after("read_file", {}, aws_id)
       run.token
@@ -210,8 +213,81 @@ RSpec.describe Scute::Guards::Content do
       expect(findings.first["kinds"].keys).to all(match(/\A[a-z0-9][a-z0-9_.-]{0,39}(?::[a-z0-9][a-z0-9_.-]{0,39})?\z/))
     end
 
-    it "drops a refused or throttled batch and keeps reporting; stops on 401 and 403" do
-      { 422 => 2, 429 => 2, 400 => 2, 500 => 2, 401 => 1, 403 => 1 }.each do |status, expected|
+    def entry(index) = { tool: "tool_#{index}", where: "result", action: "redacted", kinds: { "ssn" => 1 } }
+
+    def posts = fake.paths("/v1/auth/app1/agent/findings")
+
+    it "sends on its own at most one request per delay, a full batch without waiting" do
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 0.3)
+      times = []
+      fake.findings = lambda { |_body|
+        times << Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        [204, ""]
+      }
+      run = started_with
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      120.times { |i| run.report_finding(**entry(i)) }
+
+      deadline = Time.now + 5
+      sleep 0.02 while times.size < 3 && Time.now < deadline
+      expect(posts.map { |s| s.body["findings"].size }).to eq([50, 50, 20])
+      expect(times.first - started).to be < 0.25 # the full batch didn't wait for the timer
+      expect(times.each_cons(2).map { |a, b| b - a }).to all(be >= 0.28)
+      expect(findings.map { |f| f["tool"] }).to eq((0...120).map { |i| "tool_#{i}" })
+    end
+
+    it "flush_findings drains every batch now" do
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 30)
+      run = started_with
+      120.times { |i| run.report_finding(**entry(i)) }
+      run.flush_findings
+
+      expect(findings.size).to eq(120)
+      expect(posts.map { |s| s.body["findings"].size }).to all(be <= 50)
+    end
+
+    it "keeps a throttled batch and tries it once more, then drops it" do
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 30)
+      fake.findings = ->(_body) { [429, JSON.generate(error: "Too many requests", error_code: "rate_limited")] }
+      run = started_with
+      run.after("read_file", {}, aws_id)
+
+      run.flush_findings
+      expect(posts.size).to eq(1)
+      run.flush_findings
+      expect(posts.size).to eq(2) # the same batch, once more
+      run.flush_findings
+      expect(posts.size).to eq(2) # dropped after the second 429
+      expect(posts.map { |s| s.body["findings"].first.keys.sort }).to all(eq(%w[action at kinds task tool where]))
+
+      fake.findings = nil
+      run.after("read_file", {}, aws_id)
+      run.flush_findings
+      expect(posts.size).to eq(3) # reporting goes on
+    end
+
+    it "stops draining on a 429 and respects the cap with the kept batch" do
+      stub_const("Scute::Harness::ContentReports::FINDINGS_DELAY", 30)
+      run = run_with
+      500.times { |i| run.report_finding(**entry(i)) }
+      run.token
+      calls = 0
+      fake.findings = ->(_body) { (calls += 1) == 1 ? [429, "{}"] : [204, ""] }
+
+      run.flush_findings
+      expect(posts.size).to eq(1) # stopped at the throttle; nothing else went out
+      20.times { |i| run.report_finding(**entry(500 + i)) }
+      expect(run.instance_variable_get(:@findings).size).to eq(500)
+
+      run.flush_findings
+      sent = posts.drop(1).flat_map { |s| s.body["findings"] }
+      expect(sent.size).to eq(500)
+      expect(sent.first["tool"]).to eq("tool_20") # the oldest were dropped at the cap
+      expect(sent.last["tool"]).to eq("tool_519")
+    end
+
+    it "drops a refused batch and keeps reporting; stops on 401 and 403" do
+      { 422 => 2, 400 => 2, 500 => 2, 401 => 1, 403 => 1 }.each do |status, expected|
         api = FakeScute.new
         calls = 0
         api.findings = ->(_body) { (calls += 1) == 1 || expected == 1 ? [status, JSON.generate(error: "no", error_code: "invalid")] : [204, ""] }
