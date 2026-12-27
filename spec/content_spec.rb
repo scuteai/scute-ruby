@@ -197,7 +197,8 @@ RSpec.describe Scute::Guards::Content do
 
     it "sends names the API accepts, whatever a provider calls its kinds" do
       odd = lambda do |text, _where|
-        text.include?("forbidden") ? [{ kind: "Policy Violation/PII: Tr\u00E8s Secret", match: "forbidden" }, { kind: "***", match: "forbidden" }] : []
+        found = text.include?("forbidden")
+        found ? [{ kind: "Policy Violation/PII: Tr\u00E8s Secret", match: "forbidden" }, { kind: "***", match: "forbidden" }] : []
       end
       run = started_with(Scute::Guards.content(providers: [odd]))
       run.after(" read notes " * 30, {}, "a forbidden word")
