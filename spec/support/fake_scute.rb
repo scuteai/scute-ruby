@@ -11,6 +11,8 @@ class FakeScute
 
   attr_reader :seen
   attr_accessor :request_status, :ttl, :ceiling, :decide, :down, :verification_status, :signing_keys, :revoked, :people, :plan_needed
+  # Replace the answer to POST /agent/findings (default: 204): ->(body) { [status, raw] }.
+  attr_accessor :findings
 
   def initialize(decide: nil, ceiling: %w[invoice:read invoice:refund], request_status: "pending", ttl: 1800)
     @decide = decide
@@ -193,6 +195,11 @@ class FakeScute
       return json({ error: "Task token missing" }, 401) unless task
 
       json({ known: Array(body["tools"]).size, new: [], changed: [] })
+    in [:post, "/v1/auth/app1/agent/findings"]
+      return json({ error: "Task token missing" }, 401) unless task
+      return findings.call(body) if findings
+
+      [204, ""]
     in [:post, "/v1/auth/app1/agent/decoys"]
       return json({ error: "Task token missing" }, 401) unless task
 

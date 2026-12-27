@@ -9,6 +9,8 @@ module Scute
   #   refund = run.wrap("refund_invoice") { |args| Billing.refund(**args) }
   class Harness
     attr_reader :agent, :mode, :guards, :store, :client
+    # @api private: the API answered 404 to a findings report (an older API), so no more are sent.
+    attr_accessor :findings_unsupported
 
     # tools: { refund_invoice: { tier: :high }, get_weather: false }
     # on_decision: ->(event) {} for every decision; on_alert: ->(event) {} when a monitor-mode guard would block.
